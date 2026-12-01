@@ -5350,15 +5350,18 @@ function textoHora(ts) {
 
 // Documento → fila como la que usaba la página (lista, filtros, historial)
 function regDeDoc(id, x) {
+  const o = x.migrado ? (x.origen || {}) : {};
   return {
     id_registro: id, formato: x.formato, nombre_formato: x.nombre_formato || '', codigo_formato: x.codigo_formato || '',
     fecha: x.fecha || '', turno: x.turno || '', codigo: x.codigo || '',
     responsable: x.realizado_por || x.responsable || '', cargo_responsable: x.cargo_responsable || x.cargo_realiza || '',
     observaciones: x.observaciones || '',
-    usuario: x.creado_por || '', fecha_registro: textoHora(x.creado_en),
-    fecha_modificacion: x.version > 1 ? textoHora(x.editado_en) : '',
-    revisado_por: x.revisado_por || '', cargo_revisa: x.cargo_revisa || '', fecha_revision: textoHora(x.revisado_en),
-    estado: x.estado || '', cerrado_por: x.cerrado_por || '', fecha_cierre: textoHora(x.cerrado_en),
+    usuario: o.usuario || x.creado_por || '', fecha_registro: o.fecha_registro || textoHora(x.creado_en),
+    fecha_modificacion: x.version > 1 ? textoHora(x.editado_en) : (o.fecha_modificacion || ''),
+    revisado_por: x.revisado_por || '', cargo_revisa: x.cargo_revisa || '',
+    fecha_revision: x.revisado_en ? textoHora(x.revisado_en) : x.revisado_por ? (o.fecha_revision || '') : '',
+    estado: x.estado || '', cerrado_por: x.cerrado_por || '',
+    fecha_cierre: x.cerrado_en ? textoHora(x.cerrado_en) : x.estado === CERRADO ? (o.fecha_cierre || '') : '',
     version: x.version || 0,
   };
 }
@@ -5624,11 +5627,6 @@ cargarDatos = async function () {
 
 // Eliminar todo no existe en la base de datos (nada se borra)
 const mostrarBorrarTodoHoja = mostrarBorrarTodo;
-mostrarBorrarTodo = function () {
-  if (!hayFirestore()) return mostrarBorrarTodoHoja();
-  const b = $('btn-borrar-todo');
-  if (b) b.style.display = 'none';
-};
 
 // Al cerrar sesión de la página también se cierra la de Firebase
 const cerrarSesionHoja = cerrarSesion, forzarLogoutHoja = forzarLogout;
@@ -5646,6 +5644,127 @@ if (/-pruebas$/.test(window.FIREBASE_FORMATOS?.projectId || '')) {
     'font:600 12px/1 "Plus Jakarta Sans",sans-serif;padding:6px 14px;border-radius:0 0 8px 8px;pointer-events:none;letter-spacing:.3px';
   document.body.appendChild(l);
 }
+
+// ════════════════════════════════════════════════════════════════════════
+// TRAER LOS REGISTROS DE LA HOJA (migración, solo administradores)
+// Lee REGISTROS de la hoja configurada y crea en Firestore los que todavía
+// no estén. Cada uno queda marcado migrado = true, con sus fechas y su
+// usuario originales en 'origen', y su versión 1 en el historial.
+// Se puede repetir: los que ya están no se tocan.
+// ════════════════════════════════════════════════════════════════════════
+// Fecha y hora de la hoja (número de serie de Google o texto) → texto
+function textoHoja(v) {
+  if (v === '' || v == null) return '';
+  if (typeof v === 'number' && v > 20000 && v < 80000) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.round(v * 86400000));
+    return d.toISOString().slice(0, 19).replace('T', ' ').replace(/ 00:00:00$/, '');
+  }
+  return String(v).trim();
+}
+
+function docMigrado(r) {
+  const f = fmtPorId(String(r.formato || '').trim());
+  if (!f) throw new Error('formato desconocido: ' + r.formato);
+  const fecha = aISO(r.fecha);
+  if (!/^20[2-9]\d-[01]\d-[0-3]\d$/.test(fecha)) throw new Error('fecha inválida: ' + r.fecha);
+  let d = {};
+  if (String(r.datos || '').trim()) { d = JSON.parse(r.datos); delete d._v; }
+  const doc = aDoc(f, d);
+  const revisado = String(r.revisado_por || '').trim();
+  const estado = String(r.estado || '').trim().toUpperCase() === EN_EDICION && !revisado ? EN_EDICION : CERRADO;
+  const out = {
+    formato: f.id, nombre_formato: f.nombre, codigo_formato: String(r.codigo_formato || f.codigo), version_formato: String(f.version ?? ''),
+    fecha, turno: String(r.turno ?? '').trim(), codigo: String(r.codigo ?? '').trim(),
+    presentacion: doc.presentacion ?? '', linea: doc.linea ?? '', maquina: doc.maquina ?? '',
+    responsable: doc.responsable ?? '', cargo_responsable: String(r.cargo_responsable || ''),
+    observaciones: doc.observaciones ?? String(r.observaciones || ''),
+    realizado_por: doc.realizado_por ?? '', cargo_realiza: doc.cargo_realiza ?? '',
+    secciones: doc.secciones, estado, cerrado_por: String(r.cerrado_por || '').trim(),
+    revisado_por: revisado, cargo_revisa: String(r.cargo_revisa || '').trim(),
+    migrado: true,
+    origen: {
+      hoja: SHEET_ID, usuario: String(r.usuario || '').trim(), responsable: String(r.responsable || '').trim(),
+      fecha_registro: textoHoja(r.fecha_registro), fecha_modificacion: textoHoja(r.fecha_modificacion),
+      fecha_revision: textoHoja(r.fecha_revision), fecha_cierre: textoHoja(r.fecha_cierre),
+      estado: String(r.estado || '').trim(),
+    },
+  };
+  if (doc.otros) out.otros = doc.otros;
+  // Comprobación: lo que se va a guardar se vuelve a abrir igual
+  const canon = o => Array.isArray(o) ? o.map(canon) : o && typeof o === 'object'
+    ? Object.keys(o).sort().reduce((a, k) => (a[k] = canon(o[k]), a), {}) : o;
+  if (JSON.stringify(canon(limpiarDatos(d))) !== JSON.stringify(canon(limpiarDatos(deDoc(f, out)))))
+    throw new Error('la conversión no quedó idéntica');
+  return out;
+}
+
+async function migrarDesdeHoja() {
+  if (!hayFirestore() || !isAdmin()) return toast('Solo un administrador puede traer los registros de la hoja.', 'error');
+  if (!hayHoja()) return toast('La página no tiene hoja configurada.', 'error');
+  const st = $('sync-status');
+  st.textContent = 'Leyendo la hoja...';
+  let filas;
+  try {
+    const cab = await leerVarios([`${HOJA_REG}!1:1`]);
+    fijarOrden(HOJA_REG, cab.valueRanges?.[0]?.values?.[0], COLS_REG);
+    const cr = cols(HOJA_REG, COLS_REG);
+    const d = await leerRango(`${HOJA_REG}!A2:${colLetra(cr.length - 1)}`);
+    filas = (d.values || []).map(f => rowToObj(f, cr)).filter(r => String(r.id_registro ?? '').trim());
+  } catch (e) { estadoConexion(); return toast('No se pudo leer la hoja: ' + e.message, 'error'); }
+  const pendientes = [], malos = [];
+  filas.forEach(r => {
+    const id = String(r.id_registro).trim();
+    try { pendientes.push({ id, doc: docMigrado(r) }); } catch (e) { malos.push(`${id}: ${e.message}`); }
+  });
+  if (!confirm(`La hoja tiene ${filas.length} registros.\n\nSe traerán a la base de datos los que todavía no estén (los que ya están no se tocan).` +
+               (malos.length ? `\n\n${malos.length} no se pueden traer y se listarán al final.` : '') + '\n\n¿Continuar?')) { estadoConexion(); return; }
+  const yo = String(userInfo?.email || '').toLowerCase();
+  const { db, F } = fb;
+  let hechos = 0, yaEstaban = 0, i = 0;
+  const errores = [...malos];
+  const uno = async ({ id, doc }) => {
+    const ref = F.doc(db, COL_FS, id);
+    const s = await F.getDoc(ref);
+    if (s.exists()) { yaEstaban++; return; }
+    const ahora = F.serverTimestamp();
+    const lote = F.writeBatch(db);
+    lote.set(ref, { ...doc, version: 1, anulado: false, creado_por: yo, creado_en: ahora, editado_por: yo, editado_en: ahora });
+    lote.set(F.doc(db, COL_FS, id, 'historial', '1'), { quien: yo, cuando: ahora, accion: 'migrar desde la hoja', datos: doc });
+    await lote.commit();
+    hechos++;
+  };
+  // De a 4 a la vez: cada registro va en su propio lote (las reglas revisan uno por uno)
+  const trabajador = async () => {
+    while (i < pendientes.length) {
+      const p = pendientes[i++];
+      try { await uno(p); } catch (e) { errores.push(`${p.id}: ${mensajeFS(e)}`); }
+      st.textContent = `Trayendo de la hoja... ${hechos + yaEstaban + errores.length - malos.length} de ${pendientes.length}`;
+    }
+  };
+  await Promise.all([trabajador(), trabajador(), trabajador(), trabajador()]);
+  estadoConexion();
+  window.__mig = { hechos, yaEstaban, errores }; console.log('Migración:', { hechos, yaEstaban, errores });
+  alert(`Listo.\n\nTraídos: ${hechos}\nYa estaban: ${yaEstaban}\nNo se pudieron traer: ${errores.length}` +
+        (errores.length ? '\n\n' + errores.slice(0, 15).join('\n') + (errores.length > 15 ? `\n… y ${errores.length - 15} más (ver consola)` : '') : ''));
+}
+
+// En Firestore, en el lugar de "Eliminar todo" va "Traer de la hoja" (solo administradores)
+mostrarBorrarTodo = function () {
+  if (!hayFirestore()) return mostrarBorrarTodoHoja();
+  const b = $('btn-borrar-todo');
+  if (!b) return;
+  b.style.display = 'none';
+  let m = $('btn-migrar');
+  if (!m) {
+    m = document.createElement('button');
+    m.id = 'btn-migrar'; m.className = 'btn btn-sm'; m.textContent = 'Traer de la hoja';
+    m.title = 'Solo administradores: crea en la base de datos los registros de la hoja que todavía no estén';
+    m.onclick = migrarDesdeHoja;
+    b.after(m);
+  }
+  const enHistorial = $('view-historial')?.classList.contains('active');
+  m.style.display = enHistorial && isAdmin() ? '' : 'none';
+};
 
 </script>
 <script>
